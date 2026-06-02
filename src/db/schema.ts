@@ -13,7 +13,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { vector } from "drizzle-orm/pg-core";
 
-export const landListings = pgTable("land_listings", {
+export const landUpdatedListings = pgTable("land_updated_listings", {
   id: bigserial("id", { mode: "number" }).primaryKey(),
   url: text("url"),
   title: text("title"),
@@ -56,19 +56,19 @@ export const landListings = pgTable("land_listings", {
 });
 
 /** Embeddings for land listing descriptions (Vertex AI; 768 dimensions for text-embedding-005 / text-multilingual-embedding-002). */
-export const landListingEmbeddings = pgTable(
-  "land_listing_embeddings",
+export const landUpdatedListingsEmbeddings = pgTable(
+  "land_updated_listings_embeddings",
   {
     id: bigserial("id", { mode: "number" }).primaryKey(),
     listingId: integer("listing_id")
       .notNull()
-      .references(() => landListings.id, { onDelete: "cascade" })
+      .references(() => landUpdatedListings.id, { onDelete: "cascade" })
       .unique(),
     embedding: vector("embedding", { dimensions: 768 }).notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
-    index("land_listing_embeddings_embedding_idx").using(
+    index("land_updated_listings_embeddings_embedding_idx").using(
       "hnsw",
       table.embedding.op("vector_cosine_ops")
     ),

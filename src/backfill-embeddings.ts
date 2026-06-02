@@ -1,28 +1,85 @@
 /**
- * Backfill script: read land_listings, embed the description field via Vertex AI,
- * and upsert into land_listing_embeddings. Run with: npm run backfill:ts
+ * Backfill script: read land_updated_listings, embed the description field via Vertex AI,
+ * and upsert into land_updated_listings_embeddings. Run with: npm run backfill:ts
  *
  * Requires: DATABASE_URL, GOOGLE_CLOUD_PROJECT, GOOGLE_APPLICATION_CREDENTIALS (path to service account JSON).
+ *
+ * Optional env:
+ *   SKIP_EXISTING=true     — skip listings that already have an embedding row (default: true)
+ *   RECONNECT_EVERY=25     — reconnect to Postgres every N batches (default: 25)
  */
 import "dotenv/config";
 import { existsSync } from "fs";
 import { resolve } from "path";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { sql } from "drizzle-orm";
-import pg from "pg";
-import { registerTypes } from "pgvector/pg";
-import { landListings, landListingEmbeddings } from "./db/schema.js";
+import { and, eq, gt, notExists, sql } from "drizzle-orm";
+import type { NodePgDatabase } from "drizzle-orm/node-postgres";
+import { landUpdatedListings, landUpdatedListingsEmbeddings } from "./db/schema.js";
+import { DbSession } from "./db/session.js";
 import { getEmbedding } from "./embedding.js";
 
 const BATCH_SIZE = 50;
-const CONCURRENCY = 10; // parallel getEmbedding calls per batch (safe; 429s are retried)
+const CONCURRENCY = 10;
 const EMBEDDING_DIMENSIONS = 768;
+const DEFAULT_RECONNECT_EVERY = 25;
+
+const skipExisting = process.env.SKIP_EXISTING !== "false";
+const reconnectEvery = Math.max(
+  1,
+  parseInt(process.env.RECONNECT_EVERY ?? String(DEFAULT_RECONNECT_EVERY), 10) || DEFAULT_RECONNECT_EVERY
+);
 
 function buildDescriptionText(description: string[] | null | undefined): string {
   if (!description || !Array.isArray(description) || description.length === 0) {
     return "";
   }
   return description.filter(Boolean).join("\n").trim();
+}
+
+function listingHasNoEmbedding(db: NodePgDatabase) {
+  return notExists(
+    db
+      .select({ listingId: landUpdatedListingsEmbeddings.listingId })
+      .from(landUpdatedListingsEmbeddings)
+      .where(eq(landUpdatedListingsEmbeddings.listingId, landUpdatedListings.id))
+  );
+}
+
+async function countListings(session: DbSession): Promise<number> {
+  const [{ count }] = await session.withRetry((db) => {
+    const base = db.select({ count: sql<number>`count(*)::int` }).from(landUpdatedListings);
+    if (skipExisting) {
+      return base.where(listingHasNoEmbedding(db));
+    }
+    return base;
+  });
+  return Number(count) || 0;
+}
+
+async function fetchBatch(session: DbSession, afterId: number) {
+  return session.withRetry((db) => {
+    const conditions = [gt(landUpdatedListings.id, afterId)];
+    if (skipExisting) {
+      conditions.push(listingHasNoEmbedding(db));
+    }
+    return db
+      .select({ id: landUpdatedListings.id, description: landUpdatedListings.description })
+      .from(landUpdatedListings)
+      .where(and(...conditions))
+      .orderBy(landUpdatedListings.id)
+      .limit(BATCH_SIZE);
+  });
+}
+
+async function upsertEmbedding(session: DbSession, listingId: number, embedding: number[]) {
+  await session.withRetry((db) =>
+    db
+      .insert(landUpdatedListingsEmbeddings)
+      .values({ listingId, embedding })
+      .onConflictDoUpdate({
+        target: landUpdatedListingsEmbeddings.listingId,
+        set: { embedding, updatedAt: sql`now()` },
+      })
+  );
 }
 
 async function main() {
@@ -51,12 +108,9 @@ async function main() {
     process.exit(1);
   }
 
-  const client = new pg.Client({ connectionString: databaseUrl });
-  await client.connect();
-  await registerTypes(client);
-  const db = drizzle(client);
+  const session = new DbSession(databaseUrl);
+  await session.connect();
 
-  // Fail fast if Vertex AI credentials are missing
   try {
     await getEmbedding("test");
   } catch (err) {
@@ -66,40 +120,36 @@ async function main() {
       console.error("  1. Run: gcloud auth application-default login");
       console.error("  2. Or set GOOGLE_APPLICATION_CREDENTIALS to your service account JSON path in .env");
       console.error("See: https://cloud.google.com/docs/authentication/getting-started");
-      await client.end();
       process.exit(1);
     }
     throw err;
   }
 
-  let offset = 0;
+  const totalRemaining = await countListings(session);
+  let lastId = 0;
+  let batchesSinceReconnect = 0;
   let totalProcessed = 0;
-  let totalSkipped = 0;
+  let totalSkippedEmpty = 0;
   let totalUpserted = 0;
   let totalFailed = 0;
 
-  // Get total count up front for clearer progress logs
-  const [{ count }] = await db
-    .select({ count: sql<number>`count(*)` })
-    .from(landListings);
-  const totalCount = Number(count) || 0;
-
   console.log(
-    `Starting backfill: land_listings -> land_listing_embeddings (Vertex AI, 768d). Total rows: ${totalCount}. Concurrency: ${CONCURRENCY}.`
+    `Starting backfill: land_updated_listings -> land_updated_listings_embeddings (Vertex AI, 768d). ` +
+      `Remaining: ${totalRemaining}. Concurrency: ${CONCURRENCY}. ` +
+      `Skip existing: ${skipExisting}. Reconnect every ${reconnectEvery} batches.`
   );
 
   while (true) {
-    const batch = await db
-      .select({ id: landListings.id, description: landListings.description })
-      .from(landListings)
-      .orderBy(landListings.id)
-      .limit(BATCH_SIZE)
-      .offset(offset);
+    if (batchesSinceReconnect >= reconnectEvery) {
+      await session.reconnect();
+      batchesSinceReconnect = 0;
+    }
 
+    const batch = await fetchBatch(session, lastId);
     if (batch.length === 0) break;
 
     const rowsToEmbed = batch.filter((row) => buildDescriptionText(row.description).length > 0);
-    totalSkipped += batch.length - rowsToEmbed.length;
+    totalSkippedEmpty += batch.length - rowsToEmbed.length;
 
     for (let i = 0; i < rowsToEmbed.length; i += CONCURRENCY) {
       const chunk = rowsToEmbed.slice(i, i + CONCURRENCY);
@@ -112,13 +162,7 @@ async function main() {
               console.warn(`Wrong embedding length for listing ${row.id}, skipping.`);
               return "failed" as const;
             }
-            await db
-              .insert(landListingEmbeddings)
-              .values({ listingId: row.id, embedding })
-              .onConflictDoUpdate({
-                target: landListingEmbeddings.listingId,
-                set: { embedding, updatedAt: sql`now()` },
-              });
+            await upsertEmbedding(session, row.id, embedding);
             return "upserted" as const;
           } catch (err) {
             console.warn(`Failed listing ${row.id}:`, err);
@@ -130,23 +174,32 @@ async function main() {
       totalFailed += results.filter((r) => r === "failed").length;
     }
 
+    lastId = batch[batch.length - 1]!.id;
     totalProcessed += batch.length;
-    offset += batch.length;
+    batchesSinceReconnect += 1;
+
     const percent =
-      totalCount > 0 ? ((offset / totalCount) * 100).toFixed(1) : "100.0";
+      totalRemaining > 0 ? ((totalProcessed / totalRemaining) * 100).toFixed(1) : "100.0";
     console.log(
-      `Processed ${offset}/${totalCount} rows (${percent}%) ` +
-        `(upserted: ${totalUpserted}, skipped: ${totalSkipped}, failed: ${totalFailed}).`
+      `Batch through id ${lastId} — processed ${totalProcessed} in loop ` +
+        `(${percent}% of ${totalRemaining} remaining at start) ` +
+        `(upserted: ${totalUpserted}, empty description: ${totalSkippedEmpty}, failed: ${totalFailed}).`
     );
 
     if (batch.length < BATCH_SIZE) break;
   }
 
-  console.log("Backfill done.", { totalProcessed, totalUpserted, totalSkipped, totalFailed });
-  await client.end();
+  console.log("Backfill done.", {
+    totalProcessed,
+    totalUpserted,
+    totalSkippedEmpty,
+    totalFailed,
+    lastId,
+  });
+  await session.disconnect();
 }
 
-main().catch((err) => {
+main().catch(async (err) => {
   console.error(err);
   process.exit(1);
 });
